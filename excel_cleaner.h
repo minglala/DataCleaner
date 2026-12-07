@@ -43,6 +43,9 @@ typedef struct {
     long long numbers_found;     // 提取到的数字个数
     long long dates_normalized;  // 标准化的日期个数
     long long formula_cells;     // 原样保留（未清洗）的公式单元格数（仅 xlsx 原位模式）
+    long long skipped_cells;     // 原样保留的非文本/非数值类型单元格（t="b"/"e"/"d"/"str"）
+    long long truncated_number_cells; // 数字超过 MAX_NUMS_PER_CELL 导致统计不完整的单元格数
+    long long nonfinite_cells;   // inf/nan 等无法作为合法数值写出、已退回文本的单元格数
 } CleanStats;
 
 // 进度回调：user 为透传上下文

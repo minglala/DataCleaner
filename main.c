@@ -156,7 +156,7 @@ static void ExtractDir(const wchar_t* path, wchar_t* dir, size_t n) {
     if (slash) *slash = L'\0';
 }
 
-static void ScanFolder(const wchar_t* dir, int* added, int* skipped) {
+static void ScanFolder(const wchar_t* dir, int* added, int* skipped, int* reparse_skipped) {
     if (wcslen(dir) + 4 >= DC_PATH) return;
 
     wchar_t pattern[DC_PATH];
@@ -174,7 +174,16 @@ static void ScanFolder(const wchar_t* dir, int* added, int* skipped) {
         swprintf(full, DC_PATH, L"%s\\%s", dir, fd.cFileName);
 
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            ScanFolder(full, added, skipped);
+            // 跳过 junction / symlink 等重解析点：目录联接会形成环路，
+            // 让同一批文件以不同路径被重复加入，最终撞上 MAX_FILES_LIMIT
+            // 且日志把它误报成"重复/不支持的类型"。
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                ScanFolder(full, added, skipped, reparse_skipped);
+            } else {
+                // 单独计数：重解析点不是"重复/不支持类型"，混入 skipped 会让日志归因错误
+                if (reparse_skipped) (*reparse_skipped)++;
+                else (*skipped)++;
+            }
         } else {
             AddFileToList(full, added, skipped);
         }
@@ -236,11 +245,16 @@ static void OnAddFolder(HWND hwnd) {
     if (pidl) {
         wchar_t dir[DC_PATH];
         if (SHGetPathFromIDListW(pidl, dir)) {
-            int added = 0, skipped = 0;
-            ScanFolder(dir, &added, &skipped);
+            int added = 0, skipped = 0, reparse_skipped = 0;
+            ScanFolder(dir, &added, &skipped, &reparse_skipped);
             wcsncpy(g_szLastDir, dir, DC_PATH - 1);
             g_szLastDir[DC_PATH - 1] = L'\0';
             LogAddResult(L"扫描文件夹", added, skipped);
+            if (reparse_skipped > 0) {
+                wchar_t rmsg[192];
+                swprintf(rmsg, 192, L"另有 %d 个目录联接/符号链接已跳过（避免环路重复扫描）。", reparse_skipped);
+                AppendLog(rmsg);
+            }
         }
         CoTaskMemFree(pidl);
     }

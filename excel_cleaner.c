@@ -115,14 +115,21 @@ static char* normalize_number_text(const char* text) {
 }
 
 // 提取数字；raws 非 NULL 时同时记录每个数字在规范化文本中的原始字面（供长整数原样输出）
-static int extract_numbers(const char* text, double* nums, char (*raws)[64], int max_nums) {
+static int extract_numbers(const char* text, double* nums, char (*raws)[64], int max_nums, int* truncated) {
+    if (truncated) *truncated = 0;
     if (!text || !*text) return 0;
     char* norm = normalize_number_text(text);
     const char* src = norm ? norm : text;
     int count = 0;
     const char* p = src;
 
-    while (*p && count < max_nums) {
+    while (*p) {
+        if (count >= max_nums) {
+            // 达到上限后仍有剩余数字：求和/均值/计数结果将不完整，
+            // 必须让调用方知道，否则用户拿到的是"成功但算错"。
+            if (truncated) *truncated = 1;
+            break;
+        }
         const char* start = NULL;
         if (*p == '-' && (isdigit((unsigned char)*(p + 1)) || (*(p + 1) == '.' && isdigit((unsigned char)*(p + 2))))) {
             start = p;
@@ -165,11 +172,14 @@ static int is_long_integer_token(const char* s) {
 
 static void format_double_clean(double val, char* buf, size_t buf_size) {
     // 2^53 以内的整数可被 double 精确表示，直接输出整数形式，
-    // 避免 %.6g 把长整数写成科学计数法而丢失精度
+    // 避免 %g 把长整数写成科学计数法而丢失精度。
+    // 非整数统一用 %.15g（与 dc_format_sheet_number 保持一致）：
+    // %.6g 只有 6 位有效数字，会把 1234567.89 写成 1.23457e+06，
+    // 造成金额/科学数据静默失真。
     if (floor(val) == val && fabs(val) < 9007199254740992.0) {
         snprintf(buf, buf_size, "%.0f", val);
     } else {
-        snprintf(buf, buf_size, "%.6g", val);
+        snprintf(buf, buf_size, "%.15g", val);
     }
 }
 
@@ -192,20 +202,56 @@ static int text_keep_char(wchar_t c, int aggressive) {
     return (c >= 0x20) ? 1 : 0;
 }
 
+// UTF-8 安全拷贝：按字符边界截断，绝不切断多字节序列。
+// 直接 strncpy(out, in, out_max-1) 会把 3 字节汉字切成 1~2 字节碎片，
+// 产出非法 UTF-8 写进 sheet XML / CSV，Excel 打开时会报"需要修复"。
+// 返回 1 表示发生了截断（调用方可据此上报"内容被截断"）。
+static int utf8_copy_bounded(char* out, const char* in, size_t out_max) {
+    if (!out || out_max == 0) return 0;
+    if (!in) { out[0] = '\0'; return 0; }
+
+    size_t cap = out_max - 1;
+    size_t n = strlen(in);
+    if (n <= cap) {
+        memcpy(out, in, n + 1);
+        return 0;
+    }
+
+    // 从 cap 处向前回退，跳过所有 UTF-8 续字节 (10xxxxxx)
+    size_t cut = cap;
+    while (cut > 0 && ((unsigned char)in[cut] & 0xC0) == 0x80) cut--;
+
+    // cut 现在指向某个字符的首字节；确认该字符完整落在 cap 内
+    unsigned char lead = (unsigned char)in[cut];
+    size_t need = (lead < 0x80) ? 1
+                : (lead >= 0xF0) ? 4
+                : (lead >= 0xE0) ? 3
+                : (lead >= 0xC0) ? 2
+                : 0;
+    if (need == 0 || cut + need > cap) {
+        if (cut == 0) { out[0] = '\0'; return 1; }
+        cut--;
+        while (cut > 0 && ((unsigned char)in[cut] & 0xC0) == 0x80) cut--;
+    }
+
+    memcpy(out, in, cut);
+    out[cut] = '\0';
+    return 1;
+}
+
 static void text_clean_utf8(const char* in, int aggressive, char* out, size_t out_max) {
     out[0] = '\0';
     if (!in || !*in) return;
 
     wchar_t* w = utf8_to_wchar(in);
     if (!w) {
-        strncpy(out, in, out_max - 1);
-        out[out_max - 1] = '\0';
+        utf8_copy_bounded(out, in, out_max);
         return;
     }
 
     int n = (int)wcslen(w);
     wchar_t* tmp = (wchar_t*)malloc(((size_t)n + 1) * sizeof(wchar_t));
-    if (!tmp) { free(w); strncpy(out, in, out_max - 1); out[out_max - 1] = '\0'; return; }
+    if (!tmp) { free(w); utf8_copy_bounded(out, in, out_max); return; }
 
     // 1. 全角转半角 + 2. 过滤字符
     int k = 0;
@@ -238,8 +284,7 @@ static void text_clean_utf8(const char* in, int aggressive, char* out, size_t ou
 
     char* u = wchar_to_utf8_len(tmp, m);
     if (u) {
-        strncpy(out, u, out_max - 1);
-        out[out_max - 1] = '\0';
+        utf8_copy_bounded(out, u, out_max);
         free(u);
     }
     free(tmp);
@@ -282,8 +327,7 @@ static int is_date_sep(wchar_t c) {
 // 尝试将输入识别为日期（可带时间）并标准化为 YYYY-MM-DD[ HH:MM[:SS]]
 // 返回 1 表示已标准化（out 为结果）；返回 0 表示无法识别（out 复制原文）
 static int date_normalize_utf8(const char* in, char* out, size_t out_max) {
-    strncpy(out, in, out_max - 1);
-    out[out_max - 1] = '\0';
+    utf8_copy_bounded(out, in, out_max);
     if (!in || !*in) return 0;
 
     wchar_t* w = utf8_to_wchar(in);
@@ -365,8 +409,7 @@ static int date_normalize_utf8(const char* in, char* out, size_t out_max) {
 
         char* u = wchar_to_utf8(wout);
         if (u) {
-            strncpy(out, u, out_max - 1);
-            out[out_max - 1] = '\0';
+            utf8_copy_bounded(out, u, out_max);
             free(u);
             result = 1;
         }
@@ -386,10 +429,12 @@ typedef struct {
 } CellContext;
 
 static void clean_cell_value_c(const char* in, const CleanOptions* opts, char* out,
-                               size_t out_max, int* is_number, double* out_num, int* nums_found) {
+                               size_t out_max, int* is_number, double* out_num, int* nums_found,
+                               int* nums_truncated) {
     *is_number = 0;
     *out_num = 0.0;
     *nums_found = 0;
+    if (nums_truncated) *nums_truncated = 0;
     out[0] = '\0';
     if (!in || !*in) return;
 
@@ -400,20 +445,20 @@ static void clean_cell_value_c(const char* in, const CleanOptions* opts, char* o
 
     if (opts->mode == CLEAN_MODE_DATE) {
         if (!date_normalize_utf8(in, out, out_max)) {
-            strncpy(out, in, out_max - 1);
-            out[out_max - 1] = '\0';
+            utf8_copy_bounded(out, in, out_max);
         }
         return;
     }
 
     double nums[MAX_NUMS_PER_CELL];
     char raws[MAX_NUMS_PER_CELL][64];
-    int count = extract_numbers(in, nums, raws, MAX_NUMS_PER_CELL);
+    int truncated = 0;
+    int count = extract_numbers(in, nums, raws, MAX_NUMS_PER_CELL, &truncated);
     *nums_found = count;
+    if (truncated && nums_truncated) *nums_truncated = 1;
 
     if (count == 0) {
-        strncpy(out, in, out_max - 1);
-        out[out_max - 1] = '\0';
+        utf8_copy_bounded(out, in, out_max);
         return;
     }
 
@@ -489,8 +534,7 @@ static void clean_cell_value_c(const char* in, const CleanOptions* opts, char* o
         break;
     }
     default: {
-        strncpy(out, in, out_max - 1);
-        out[out_max - 1] = '\0';
+        utf8_copy_bounded(out, in, out_max);
         break;
     }
     }
@@ -500,7 +544,18 @@ static void clean_cell_value_c(const char* in, const CleanOptions* opts, char* o
 static void clean_and_stat(const char* in, const CellContext* ctx, char* out,
                            size_t out_max, int* is_number, double* out_num) {
     int nums_found = 0;
-    clean_cell_value_c(in, ctx->opts, out, out_max, is_number, out_num, &nums_found);
+    int nums_truncated = 0;
+    clean_cell_value_c(in, ctx->opts, out, out_max, is_number, out_num, &nums_found, &nums_truncated);
+    if (nums_truncated) ctx->stats->truncated_number_cells++;
+
+    // 非有限值（inf/nan）不是合法的 xsd:double，写进 <v> 会让 Excel 打开时
+    // 报"需要修复"。这类值无法被安全地表达为数字，退回文本保留原文，
+    // 让用户看到原始输入而不是一个非法数值。
+    if (*is_number && !isfinite(*out_num)) {
+        *is_number = 0;
+        ctx->stats->nonfinite_cells++;
+        utf8_copy_bounded(out, in, out_max);
+    }
 
     ctx->stats->total_cells++;
     ctx->stats->numbers_found += nums_found;
@@ -597,6 +652,17 @@ static int process_xlsx_rebuild(const wchar_t* in_path, const wchar_t* out_path,
     if (sheetlist) xlsxioread_sheetlist_close(sheetlist);
     if (failed && cb) cb(user, 0, L"错误：内存不足，无法读取工作表列表！");
 
+    // sheetlist 打开失败时，上面循环一次都不会执行，sheet_count 保持 0。
+    // 若不在此处中止，会写出一个零工作表的空工作簿并报告成功——整份数据静默消失。
+    if (!sheetlist && !failed) {
+        if (cb) cb(user, 0, L"错误：无法读取工作表列表，已中止以免丢表。");
+        failed = 1;
+    }
+    if (!failed && sheet_count == 0) {
+        if (cb) cb(user, 0, L"错误：该文件未解析到任何工作表，已中止以免丢表。");
+        failed = 1;
+    }
+
     for (int i = 0; i < sheet_count && !cancelled && !failed; i++) {
         if (g_cancel_requested) { cancelled = 1; break; }
 
@@ -637,6 +703,12 @@ static int process_xlsx_rebuild(const wchar_t* in_path, const wchar_t* out_path,
                 }
             }
             xlsxioread_sheet_close(read_sheet);
+        } else {
+            // 单表打开失败时，输出里该表已由 workbook_add_worksheet 建好但为空。
+            // 继续下去会静默丢表，必须报失败中止。
+            if (cb) cb(user, 0, L"错误：无法读取工作表，已中止以免丢表。");
+            failed = 1;
+            break;
         }
     }
 
@@ -1251,17 +1323,26 @@ static void dc_free_shared(char** arr, int n) {
     free(arr);
 }
 
-// 路径归一化：去掉前导 '/' 与 './'，相对路径补 xl/ 前缀
-static void dc_normalize_part_path(const char* target, char* out, size_t out_size) {
+// 路径归一化：去掉前导 '/' 与 './'，相对路径补 xl/ 前缀。
+// 返回 0 成功，-1 表示路径超出 out 容量（截断会导致 dc_zip_find 找不到部件，
+// 必须让调用方明确走降级，而不是静默使用被截断的路径）。
+static int dc_normalize_part_path(const char* target, char* out, size_t out_size) {
     const char* t = target;
     if (t[0] == '/') t++;
     else if (strncmp(t, "./", 2) == 0) t += 2;
-    if (strncmp(t, "xl/", 3) == 0) {
-        strncpy(out, t, out_size - 1);
+
+    int need_prefix = (strncmp(t, "xl/", 3) != 0);
+    size_t tlen = strlen(t);
+    size_t need = tlen + (need_prefix ? 3 : 0) + 1;
+    if (need > out_size) return -1;
+
+    if (need_prefix) {
+        memcpy(out, "xl/", 3);
+        memcpy(out + 3, t, tlen + 1);
     } else {
-        snprintf(out, out_size, "xl/%s", t);
+        memcpy(out, t, tlen + 1);
     }
-    out[out_size - 1] = '\0';
+    return 0;
 }
 
 typedef struct { char id[64]; char target[256]; } DcRelMap;
@@ -1361,7 +1442,7 @@ static int dc_parse_sheets(DcZip* z, char (**out_paths)[256], int* out_count) {
                 paths = np;
                 path_cap = nc;
             }
-            dc_normalize_part_path(target, paths[count], 256);
+            if (dc_normalize_part_path(target, paths[count], 256) != 0) goto done;
             if (!dc_zip_find(z, paths[count])) goto done;
             count++;
             p = te;
@@ -1460,6 +1541,18 @@ static int dc_process_sheet_xml(const char* xml, char** shared, int shared_count
             if (dc_buf_put(&out, cand, (size_t)(cell_end - cand)) != 0) goto unsupported;
             ctx->stats->formula_cells++;
             *has_formula = 1;
+            cur = cell_end;
+            continue;
+        }
+
+        // 非文本/非数值类型（t="b" 布尔、t="e" 错误值、t="d" ISO 日期、t="str" 公式字符串）
+        // 整格原样保留：这些值不是可清洗的文本，若当数字文本处理会丢失 t 属性并改写语义。
+        // 例如 t="e" 的 #DIV/0! 会把里面的 0 抽成数字写成 <v>0</v>，
+        // t="b" 的 TRUE 会变成 1，t="d" 的 2024-01-01 会被拆成 2022。
+        if (strcmp(tbuf, "s") != 0 && strcmp(tbuf, "inlineStr") != 0 &&
+            strcmp(tbuf, "n") != 0 && strcmp(tbuf, "str") != 0) {
+            if (dc_buf_put(&out, cand, (size_t)(cell_end - cand)) != 0) goto unsupported;
+            ctx->stats->skipped_cells++;
             cur = cell_end;
             continue;
         }
@@ -1656,6 +1749,9 @@ static void dc_merge_stats(CleanStats* dst, const CleanStats* src) {
     dst->numbers_found += src->numbers_found;
     dst->dates_normalized += src->dates_normalized;
     dst->formula_cells += src->formula_cells;
+    dst->skipped_cells += src->skipped_cells;
+    dst->truncated_number_cells += src->truncated_number_cells;
+    dst->nonfinite_cells += src->nonfinite_cells;
 }
 
 // XLSX 原位处理主流程：统计先记本地账，成功/取消时才并入，
@@ -1741,6 +1837,7 @@ static int process_xlsx_inplace(const wchar_t* in_path, const wchar_t* out_path,
     }
 
     // 公式单元格原样保留，但其引用的单元格可能已被改写：要求 Excel 打开时全量重算
+    int recalc_unset = 0;
     if (has_formula && any_changed) {
         DcZipEntry* wbe = dc_zip_find(&z, "xl/workbook.xml");
         unsigned char* wb_xml = wbe ? dc_zip_read(&z, wbe, NULL) : NULL;
@@ -1750,7 +1847,10 @@ static int process_xlsx_inplace(const wchar_t* in_path, const wchar_t* out_path,
             wbe->new_data = (unsigned char*)patched;
             wbe->new_len = strlen(patched);
         } else if (cb) {
-            cb(user, 10, L"⚠ 提示：未能设置“打开时重算”，公式结果可能需要在 Excel 中按 F9 手动刷新。");
+            // 此处已过 90% 的数据处理阶段，用 10 会让 MappedProgress 把整体进度倒退，
+            // 用户会误以为任务重启。用 92 表示"正在收尾但有一项降级"。
+            cb(user, 92, L"⚠ 提示：未能设置“打开时重算”，公式结果可能需要在 Excel 中按 F9 手动刷新。");
+            recalc_unset = 1;
         }
     }
 
@@ -1768,6 +1868,26 @@ static int process_xlsx_inplace(const wchar_t* in_path, const wchar_t* out_path,
         wchar_t fbuf[160];
         swprintf(fbuf, 160, L"已原样保留 %lld 个公式单元格（不参与清洗）。", local.formula_cells);
         cb(user, 98, fbuf);
+    }
+    if (local.skipped_cells > 0 && cb) {
+        wchar_t sbuf[192];
+        swprintf(sbuf, 192, L"已原样保留 %lld 个非文本类型单元格（布尔/错误值/日期，未改写）。", local.skipped_cells);
+        cb(user, 98, sbuf);
+    }
+    if (local.truncated_number_cells > 0 && cb) {
+        wchar_t tbuf2[224];
+        swprintf(tbuf2, 224, L"⚠ 有 %lld 个单元格数字超过 %d 个，求和/平均结果不完整，请人工复核。",
+                 local.truncated_number_cells, MAX_NUMS_PER_CELL);
+        cb(user, 98, tbuf2);
+    }
+    if (local.nonfinite_cells > 0 && cb) {
+        wchar_t nbuf2[224];
+        swprintf(nbuf2, 224, L"⚠ 有 %lld 个单元格的数值为 inf/nan，无法作为合法数值写出，已保留原文。",
+                 local.nonfinite_cells);
+        cb(user, 98, nbuf2);
+    }
+    if (recalc_unset && cb) {
+        cb(user, 98, L"⚠ 未能写入“打开时重算”标记，公式结果可能需在 Excel 中按 F9 手动刷新。");
     }
     if (cb) cb(user, 100, L"文件处理完成。");
     rc = 0;
@@ -1999,6 +2119,7 @@ static int process_csv(const wchar_t* in_path, const wchar_t* out_path,
     int in_quotes = 0;
     int done = 0;
     int cancelled = 0;
+    int bad_csv = 0;
     int last_pct = 5;
 
     while (!done && !cancelled) {
@@ -2014,6 +2135,16 @@ static int process_csv(const wchar_t* in_path, const wchar_t* out_path,
                     if (buf_append_ch(&field, '"') != 0) { cancelled = 0; done = 1; break; }
                     i += 2;
                     continue;
+                }
+                // 闭合引号之后必须紧跟分隔符或行结束，否则是非法 CSV
+                // （例如 a"b"c 里的 c 会被原实现静默丢弃）
+                if (in_quotes) {
+                    size_t j = i + 1;
+                    if (j < len && content[j] != ',' && content[j] != '\n' && content[j] != '\r') {
+                        bad_csv = 1;
+                        done = 1;
+                        break;
+                    }
                 }
                 in_quotes = !in_quotes;
                 i++;
@@ -2074,6 +2205,18 @@ static int process_csv(const wchar_t* in_path, const wchar_t* out_path,
 
     buf_free(&field);
     free(content);
+
+    // 引号未闭合或闭合引号后跟了非法字符，说明 CSV 结构已损坏
+    // （常见于手工编辑或导出中断）。原实现会把整个文件剩余内容吞进一个字段，
+    // 输出单行单列并报成功。
+    if (in_quotes || bad_csv) {
+        fclose(out);
+        DeleteFileW(out_path);
+        if (cb) cb(user, 0, in_quotes
+                      ? L"错误：CSV 引号未闭合，文件可能已损坏，已中止以免产出错误数据。"
+                      : L"错误：CSV 闭合引号后存在多余字符，文件格式非法，已中止。");
+        return 1;
+    }
 
     int write_err = ferror(out);
     if (fclose(out) != 0 || write_err) {
@@ -2175,12 +2318,19 @@ int run_clean_jobs(FileJob* jobs, int job_count, const CleanOptions* opts,
         if (res != 0) DeleteFileW(tmp_path);
         jobs[i].result = res;
 
-        total.total_cells += jobs[i].stats.total_cells;
-        total.modified_cells += jobs[i].stats.modified_cells;
-        total.kept_cells += jobs[i].stats.kept_cells;
-        total.numbers_found += jobs[i].stats.numbers_found;
-        total.dates_normalized += jobs[i].stats.dates_normalized;
-        total.formula_cells += jobs[i].stats.formula_cells;
+        // 仅成功/取消的任务计入累计统计：失败文件的 stats 是半截数据，
+        // 混入总数会让"累计处理 N 个单元格"与"失败 M 个"自相矛盾。
+        if (res == 0) {
+            total.total_cells += jobs[i].stats.total_cells;
+            total.modified_cells += jobs[i].stats.modified_cells;
+            total.kept_cells += jobs[i].stats.kept_cells;
+            total.numbers_found += jobs[i].stats.numbers_found;
+            total.dates_normalized += jobs[i].stats.dates_normalized;
+            total.formula_cells += jobs[i].stats.formula_cells;
+            total.skipped_cells += jobs[i].stats.skipped_cells;
+            total.truncated_number_cells += jobs[i].stats.truncated_number_cells;
+            total.nonfinite_cells += jobs[i].stats.nonfinite_cells;
+        }
 
         wchar_t msg[DC_PATH + 160];
         const wchar_t* fn2 = wcsrchr(jobs[i].input, L'\\');

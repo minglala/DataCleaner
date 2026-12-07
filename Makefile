@@ -37,15 +37,21 @@ $(TARGET): $(OBJS)
 # 控制台程序（不带 -mwindows），直接包含引擎源码以覆盖 static 函数
 TEST_CFLAGS = -O1 -g -Wall -DBUILD_XLSXIO_STATIC
 TEST_TARGET = tests/test_p0.exe
+FIX_TARGET = tests/test_fixes.exe
 
 $(TEST_TARGET): tests/test_p0.c excel_cleaner.c excel_cleaner.h
 	$(CC) $(TEST_CFLAGS) tests/test_p0.c -o $(TEST_TARGET) $(STATIC_LIBS) \
 	      -lcomctl32 -lshlwapi -lshell32 -lole32 -ladvapi32 -lbcrypt
 
-test: $(TEST_TARGET)
+$(FIX_TARGET): tests/test_fixes.c excel_cleaner.c excel_cleaner.h
+	$(CC) $(TEST_CFLAGS) tests/test_fixes.c -o $(FIX_TARGET) $(STATIC_LIBS) \
+	      -lcomctl32 -lshlwapi -lshell32 -lole32 -ladvapi32 -lbcrypt
+
+test: $(TEST_TARGET) $(FIX_TARGET)
 	./$(TEST_TARGET)
+	./$(FIX_TARGET)
 
 clean:
-	rm -f *.o $(TARGET) $(TEST_TARGET)
+	rm -f *.o $(TARGET) $(TEST_TARGET) $(FIX_TARGET)
 
 .PHONY: all clean test
